@@ -260,6 +260,13 @@ const handler = async (req, res) => {
     return;
   }
 
+  // Health check (public - no auth required)
+  if (urlPath === '/api/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'ok', qwen_api: QWEN_API, model: QWEN_MODEL }));
+    return;
+  }
+
   // ===================== PROTECTED API (require auth) =====================
 
   // All /api/* routes below require valid JWT
@@ -500,13 +507,6 @@ const handler = async (req, res) => {
       return;
     }
 
-  }
-
-  // Health check (public - no auth required)
-  if (urlPath === '/api/health') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', qwen_api: QWEN_API, model: QWEN_MODEL }));
-    return;
   }
 
   // Static files
