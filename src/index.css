@@ -20,6 +20,8 @@
   --divider: #363748;
   --scrollbar-thumb: #3a3b4a;
   --scrollbar-track: transparent;
+  --bg-tertiary: #2e2f3a;
+  --accent-blue: #4f8ef7;
 
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
     'Hiragino Sans GB', 'Microsoft YaHei', 'Helvetica Neue', Helvetica, Arial,

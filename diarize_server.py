@@ -4,39 +4,49 @@
 监听 HTTP POST /diarize  接受 multipart audio 文件，返回 JSON 分段结果
 """
 import os
-import sys
 import json
 import tempfile
 import subprocess
+import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from urllib.parse import parse_qs
 import cgi
 
 HF_TOKEN = os.environ.get("HF_TOKEN", "")
 PORT = int(os.environ.get("DIARIZE_PORT", "9876"))
 
-# 懒加载 pipeline，首次请求时初始化（避免启动慢）
 _pipeline = None
+_pipeline_lock = threading.Lock()
+_pipeline_ready = threading.Event()
+_pipeline_error = None
 
-def get_pipeline():
-    global _pipeline
-    if _pipeline is None:
+
+def _load_pipeline():
+    global _pipeline, _pipeline_error
+    try:
         from pyannote.audio import Pipeline
-        print("[diarize] Loading pyannote pipeline...", flush=True)
+        print("[diarize] Loading pyannote pipeline (background)...", flush=True)
+        kwargs = {"token": HF_TOKEN} if HF_TOKEN else {}
         _pipeline = Pipeline.from_pretrained(
             "pyannote/speaker-diarization-3.1",
-            use_auth_token=HF_TOKEN,
+            **kwargs,
         )
-        print("[diarize] Pipeline loaded.", flush=True)
+        print("[diarize] Pipeline ready.", flush=True)
+    except Exception as e:
+        _pipeline_error = e
+        print(f"[diarize] Pipeline load FAILED: {e}", flush=True)
+    finally:
+        _pipeline_ready.set()
+
+
+def get_pipeline():
+    _pipeline_ready.wait()          # 等待后台加载完成
+    if _pipeline_error:
+        raise RuntimeError(f"Pipeline load failed: {_pipeline_error}")
     return _pipeline
 
 
 def convert_to_wav(src_path, dst_path):
-    """用 ffmpeg 把任意格式转成 16kHz mono wav"""
-    cmd = [
-        "ffmpeg", "-y", "-i", src_path,
-        "-ar", "16000", "-ac", "1", "-f", "wav", dst_path,
-    ]
+    cmd = ["ffmpeg", "-y", "-i", src_path, "-ar", "16000", "-ac", "1", "-f", "wav", dst_path]
     result = subprocess.run(cmd, capture_output=True, timeout=120)
     if result.returncode != 0:
         raise RuntimeError(f"ffmpeg failed: {result.stderr.decode()}")
@@ -61,7 +71,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self._json(200, {"status": "ok", "model": "pyannote/speaker-diarization-3.1"})
+            ready = _pipeline_ready.is_set()
+            status = "ready" if (ready and not _pipeline_error) else ("error" if _pipeline_error else "loading")
+            self._json(200, {"status": status, "model": "pyannote/speaker-diarization-3.1"})
         else:
             self._json(404, {"error": "not found"})
 
@@ -73,7 +85,6 @@ class Handler(BaseHTTPRequestHandler):
         content_type = self.headers.get("Content-Type", "")
         length = int(self.headers.get("Content-Length", 0))
 
-        # 读取音频字节
         if "multipart" in content_type:
             form = cgi.FieldStorage(
                 fp=self.rfile,
@@ -100,12 +111,9 @@ class Handler(BaseHTTPRequestHandler):
 
             wav = src + ".wav"
             convert_to_wav(src, wav)
-
             segments = diarize(wav)
-
             os.unlink(src)
             os.unlink(wav)
-
             self._json(200, {"segments": segments})
         except Exception as e:
             print(f"[diarize] ERROR: {e}", flush=True)
@@ -123,7 +131,9 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     if not HF_TOKEN:
-        print("WARNING: HF_TOKEN not set. Model download will require manual login.", flush=True)
-    print(f"[diarize] Starting on port {PORT}", flush=True)
+        print("WARNING: HF_TOKEN not set.", flush=True)
+    # 后台线程预加载模型，服务器立即就绪
+    threading.Thread(target=_load_pipeline, daemon=True).start()
+    print(f"[diarize] Starting on port {PORT} (model loading in background...)", flush=True)
     server = HTTPServer(("0.0.0.0", PORT), Handler)
     server.serve_forever()

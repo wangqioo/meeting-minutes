@@ -1,5 +1,10 @@
 import { useState, useCallback } from 'react';
 
+function getAuthHeaders() {
+  const token = localStorage.getItem('auth_token');
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
 /**
  * 把 pyannote 返回的 SPEAKER_00/01/... 映射成 "说话人 1/2/..."
  * 按首次出现顺序编号，保持连贯
@@ -70,7 +75,7 @@ export function useDiarization() {
       const form = new FormData();
       form.append('audio', audioBlob, 'audio.webm');
 
-      const res = await fetch('/api/diarize', { method: 'POST', body: form });
+      const res = await fetch('/api/diarize', { method: 'POST', headers: { ...getAuthHeaders() }, body: form });
       const data = await res.json();
 
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);

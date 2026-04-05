@@ -34,6 +34,7 @@ export function useFunASR() {
   const startTimeRef = useRef(null);
   const pausedTimeRef = useRef(0);
   const segCountRef = useRef(0);
+  const interimBufRef = useRef('');
   const isRecordingRef = useRef(false);
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
@@ -118,6 +119,7 @@ export function useFunASR() {
 
       const isFinal = data.is_final || data.mode === 'offline' || data.mode === '2pass-offline';
       if (isFinal) {
+        interimBufRef.current = '';
         setInterimText('');
         const speaker = data.spk !== undefined ? `说话人 ${data.spk + 1}` : '说话人 1';
         const currentTime = startTimeRef.current
@@ -143,7 +145,9 @@ export function useFunASR() {
           ];
         });
       } else {
-        setInterimText(text);
+        // Accumulate partial results so text doesn't vanish between chunks
+        interimBufRef.current += text;
+        setInterimText(interimBufRef.current);
       }
     };
 
@@ -154,6 +158,7 @@ export function useFunASR() {
 
     ws.onclose = (e) => {
       clearTimeout(connectTimeout);
+      interimBufRef.current = '';
       setInterimText('');
       if (!isRecordingRef.current) return; // intentional stop, ignore
 
@@ -258,12 +263,15 @@ export function useFunASR() {
     cleanup();
     setIsRecording(false);
     setIsPaused(false);
+    interimBufRef.current = '';
     setInterimText('');
     setMediaStream(null);
     pausedTimeRef.current = 0;
   }, [cleanup]);
 
   const pauseRecording = useCallback(() => {
+    interimBufRef.current = '';
+    setInterimText('');
     isRecordingRef.current = false;
     if (reconnectTimerRef.current) {
       clearTimeout(reconnectTimerRef.current);

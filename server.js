@@ -5,35 +5,84 @@ import { readFile, writeFile, mkdir, unlink, access } from 'fs/promises';
 import { readFileSync as readFileSyncSync } from 'fs';
 import { join, extname } from 'path';
 import { fileURLToPath } from 'url';
+import { createHmac, createHash, randomBytes } from 'crypto';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const DIST = join(__dirname, 'dist');
 const PORT = process.env.PORT || 5173;
 const CERT_DIR = join(__dirname, 'cert');
 const DATA_DIR = join(__dirname, 'data');
-const MEETINGS_FILE = join(DATA_DIR, 'meetings.json');
-const AUDIO_DIR = join(DATA_DIR, 'audio');
+const USERS_FILE = join(DATA_DIR, 'users.json');
+const JWT_SECRET = process.env.JWT_SECRET || 'meeting-minutes-secret-change-in-prod';
 
-// Ensure data dirs exist
+// Ensure base data dir exists
 await mkdir(DATA_DIR, { recursive: true });
-await mkdir(AUDIO_DIR, { recursive: true });
 
-// --- Meeting storage helpers ---
-async function loadMeetings() {
+// --- JWT helpers (no external deps) ---
+function b64url(buf) {
+  return Buffer.from(buf).toString('base64url');
+}
+function signJWT(payload) {
+  const header = b64url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const body = b64url(JSON.stringify(payload));
+  const sig = createHmac('sha256', JWT_SECRET).update(`${header}.${body}`).digest('base64url');
+  return `${header}.${body}.${sig}`;
+}
+function verifyJWT(token) {
   try {
-    const raw = await readFile(MEETINGS_FILE, 'utf8');
-    return JSON.parse(raw);
+    const [header, body, sig] = token.split('.');
+    const expected = createHmac('sha256', JWT_SECRET).update(`${header}.${body}`).digest('base64url');
+    if (sig !== expected) return null;
+    const payload = JSON.parse(Buffer.from(body, 'base64url').toString());
+    if (payload.exp && Date.now() / 1000 > payload.exp) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+// --- User storage ---
+async function loadUsers() {
+  try {
+    return JSON.parse(await readFile(USERS_FILE, 'utf8'));
   } catch {
     return [];
   }
 }
-
-async function saveMeetings(list) {
-  await writeFile(MEETINGS_FILE, JSON.stringify(list, null, 2));
+async function saveUsers(users) {
+  await writeFile(USERS_FILE, JSON.stringify(users, null, 2));
+}
+function hashPassword(password, salt) {
+  return createHash('sha256').update(salt + password).digest('hex');
 }
 
-function audioPath(id) {
-  return join(AUDIO_DIR, `${id}.audio`);
+// --- Auth middleware ---
+function getUser(req) {
+  const auth = req.headers['authorization'] || '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7) : null;
+  if (!token) return null;
+  return verifyJWT(token);
+}
+
+// --- Per-user data helpers ---
+function userDataDir(userId) {
+  return join(DATA_DIR, 'users', userId);
+}
+async function ensureUserDirs(userId) {
+  await mkdir(join(userDataDir(userId), 'audio'), { recursive: true });
+}
+async function loadMeetings(userId) {
+  try {
+    return JSON.parse(await readFile(join(userDataDir(userId), 'meetings.json'), 'utf8'));
+  } catch {
+    return [];
+  }
+}
+async function saveMeetings(userId, list) {
+  await writeFile(join(userDataDir(userId), 'meetings.json'), JSON.stringify(list, null, 2));
+}
+function audioPath(userId, id) {
+  return join(userDataDir(userId), 'audio', `${id}.audio`);
 }
 
 // Load TLS cert if available, fall back to plain HTTP
@@ -43,9 +92,8 @@ try {
     key: readFileSyncSync(join(CERT_DIR, 'key.pem')),
     cert: readFileSyncSync(join(CERT_DIR, 'cert.pem')),
   };
-} catch {
-  // cert not found, will use HTTP
-}
+} catch {}
+
 const QWEN_API = process.env.QWEN_API || 'http://192.168.1.23:30082';
 const QWEN_MODEL = process.env.QWEN_MODEL || 'qwen3.5-35b-a3b';
 const DIARIZE_API = process.env.DIARIZE_API || 'http://127.0.0.1:9876';
@@ -136,10 +184,7 @@ function proxyToQwen(payload) {
     const req = httpRequest(opts, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
-      res.on('end', () => {
-        const body = Buffer.concat(chunks).toString();
-        resolve({ status: res.statusCode, body });
-      });
+      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString() }));
     });
     req.on('error', reject);
     req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
@@ -148,253 +193,316 @@ function proxyToQwen(payload) {
   });
 }
 
+function setCORS(res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+}
+
 const handler = async (req, res) => {
   const urlPath = req.url.split('?')[0];
 
-  // API: list meetings
-  if (req.method === 'GET' && urlPath === '/api/meetings') {
-    const meetings = await loadMeetings();
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(meetings));
+  setCORS(res);
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
     return;
   }
 
-  // API: save meeting
-  if (req.method === 'POST' && urlPath === '/api/meetings') {
-    try {
-      const body = JSON.parse(await readBody(req));
-      const meetings = await loadMeetings();
-      meetings.unshift(body);
-      if (meetings.length > 200) meetings.splice(200);
-      await saveMeetings(meetings);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true }));
-    } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
-    }
-    return;
-  }
+  // ===================== AUTH ENDPOINTS (public) =====================
 
-  // API: delete meeting
-  const deleteMatch = urlPath.match(/^\/api\/meetings\/([^/]+)$/);
-  if (req.method === 'DELETE' && deleteMatch) {
-    const id = deleteMatch[1];
+  if (req.method === 'POST' && urlPath === '/api/auth/register') {
     try {
-      const meetings = await loadMeetings();
-      await saveMeetings(meetings.filter((m) => m.id !== id));
-      // delete audio file if exists
-      try { await unlink(audioPath(id)); } catch {}
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true }));
-    } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
-    }
-    return;
-  }
-
-  // API: upload audio
-  const audioUploadMatch = urlPath.match(/^\/api\/meetings\/([^/]+)\/audio$/);
-  if (req.method === 'POST' && audioUploadMatch) {
-    const id = audioUploadMatch[1];
-    try {
-      const chunks = [];
-      await new Promise((resolve, reject) => {
-        req.on('data', (c) => chunks.push(c));
-        req.on('end', resolve);
-        req.on('error', reject);
-      });
-      const buf = Buffer.concat(chunks);
-      await writeFile(audioPath(id), buf);
-      // mark hasAudio in metadata
-      const meetings = await loadMeetings();
-      const m = meetings.find((x) => x.id === id);
-      if (m) { m.hasAudio = true; await saveMeetings(meetings); }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true }));
-    } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
-    }
-    return;
-  }
-
-  // API: get audio (GET or HEAD)
-  const audioGetMatch = urlPath.match(/^\/api\/meetings\/([^/]+)\/audio$/);
-  if ((req.method === 'GET' || req.method === 'HEAD') && audioGetMatch) {
-    const id = audioGetMatch[1];
-    try {
-      if (req.method === 'HEAD') {
-        await access(audioPath(id));
-        res.writeHead(200, { 'Content-Type': 'audio/webm' });
-        res.end();
-      } else {
-        const data = await readFile(audioPath(id));
-        res.writeHead(200, { 'Content-Type': 'audio/webm' });
-        res.end(data);
-      }
-    } catch {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'not found' }));
-    }
-    return;
-  }
-
-  // API: generate meeting title
-  if (req.method === 'POST' && urlPath === '/api/generate-title') {
-    try {
-      const body = JSON.parse(await readBody(req));
-      const content = body.summary || body.transcript || '';
-      if (!content) {
+      const { username, password } = JSON.parse(await readBody(req));
+      if (!username || !password || username.length < 2 || password.length < 6) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'summary or transcript required' }));
+        res.end(JSON.stringify({ error: '用户名至少2位，密码至少6位' }));
         return;
       }
-
-      const result = await proxyToQwen({
-        model: QWEN_MODEL,
-        messages: [
-          { role: 'system', content: TITLE_SYSTEM_PROMPT },
-          { role: 'user', content: `请根据以下会议纪要生成一个简洁的会议标题：\n\n${content.slice(0, 2000)}` },
-        ],
-        temperature: 0.3,
-        max_tokens: 50,
-        chat_template_kwargs: { enable_thinking: false },
-      });
-
-      const qwen = JSON.parse(result.body);
-      const title = (qwen?.choices?.[0]?.message?.content || '').trim();
-
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ title }));
-    } catch (err) {
-      console.error('Title generation error:', err.message);
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
-    }
-    return;
-  }
-
-  // API: generate final meeting summary
-  if (req.method === 'POST' && urlPath === '/api/generate-summary') {
-    try {
-      const body = JSON.parse(await readBody(req));
-      const { transcript } = body;
-      if (!transcript) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'transcript required' }));
+      const users = await loadUsers();
+      if (users.find((u) => u.username === username)) {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: '用户名已存在' }));
         return;
       }
-
-      console.log(`[${new Date().toLocaleTimeString()}] Generating summary (${transcript.length} chars)...`);
-
-      const result = await proxyToQwen({
-        model: QWEN_MODEL,
-        messages: [
-          { role: 'system', content: SUMMARY_SYSTEM_PROMPT },
-          { role: 'user', content: `以下是完整的会议录音文本，请生成正式会议纪要：\n\n${transcript}` },
-        ],
-        temperature: 0.3,
-        max_tokens: 4000,
-        chat_template_kwargs: { enable_thinking: false },
-      });
-
-      const qwen = JSON.parse(result.body);
-      const summaryText = qwen?.choices?.[0]?.message?.content || '';
-
-      console.log(`[${new Date().toLocaleTimeString()}] Summary generated (${summaryText.length} chars)`);
-
+      const salt = randomBytes(16).toString('hex');
+      const passwordHash = hashPassword(password, salt);
+      const userId = randomBytes(8).toString('hex');
+      users.push({ id: userId, username, passwordHash, salt, createdAt: new Date().toISOString() });
+      await saveUsers(users);
+      await ensureUserDirs(userId);
+      const token = signJWT({ userId, username, iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 86400 * 30 });
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ summary: summaryText }));
+      res.end(JSON.stringify({ token, user: { id: userId, username } }));
     } catch (err) {
-      console.error('Summary generation error:', err.message);
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: err.message }));
     }
     return;
   }
 
-  // API: extract outline
-  if (req.method === 'POST' && urlPath === '/api/extract-outline') {
+  if (req.method === 'POST' && urlPath === '/api/auth/login') {
     try {
-      const body = JSON.parse(await readBody(req));
-      const transcript = body.transcript;
-      if (!transcript) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'transcript required' }));
+      const { username, password } = JSON.parse(await readBody(req));
+      const users = await loadUsers();
+      const user = users.find((u) => u.username === username);
+      if (!user || hashPassword(password, user.salt) !== user.passwordHash) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: '用户名或密码错误' }));
         return;
       }
-
-      console.log(`[${new Date().toLocaleTimeString()}] Extracting outline (${transcript.length} chars)...`);
-
-      const result = await proxyToQwen({
-        model: QWEN_MODEL,
-        messages: [
-          { role: 'system', content: SYSTEM_PROMPT },
-          { role: 'user', content: `以下是会议的实时转录文本，请提取结构化大纲：\n\n${transcript}` },
-        ],
-        temperature: 0.3,
-        max_tokens: 2000,
-        chat_template_kwargs: { enable_thinking: false },
-      });
-
-      console.log(`[${new Date().toLocaleTimeString()}] Qwen responded (status: ${result.status})`);
-
-      res.writeHead(result.status, { 'Content-Type': 'application/json' });
-      res.end(result.body);
+      const token = signJWT({ userId: user.id, username: user.username, iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 86400 * 30 });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ token, user: { id: user.id, username: user.username } }));
     } catch (err) {
-      console.error('Outline extraction error:', err.message);
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: err.message }));
     }
     return;
   }
 
-  // API: diarize — proxy raw body to Python diarize service
-  if (req.method === 'POST' && urlPath === '/api/diarize') {
-    try {
-      const chunks = [];
-      await new Promise((resolve, reject) => {
-        req.on('data', (c) => chunks.push(c));
-        req.on('end', resolve);
-        req.on('error', reject);
-      });
-      const bodyBuf = Buffer.concat(chunks);
-      const url = new URL(DIARIZE_API + '/diarize');
-      const opts = {
-        hostname: url.hostname,
-        port: url.port || 80,
-        path: url.pathname,
-        method: 'POST',
-        headers: {
-          'Content-Type': req.headers['content-type'] || 'application/octet-stream',
-          'Content-Length': bodyBuf.length,
-        },
-        timeout: 300000,
-      };
-      const result = await new Promise((resolve, reject) => {
-        const preq = httpRequest(opts, (pres) => {
-          const pc = [];
-          pres.on('data', (c) => pc.push(c));
-          pres.on('end', () => resolve({ status: pres.statusCode, body: Buffer.concat(pc).toString() }));
+  // ===================== PROTECTED API (require auth) =====================
+
+  // All /api/* routes below require valid JWT
+  if (urlPath.startsWith('/api/')) {
+    const user = getUser(req);
+    if (!user) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'unauthorized' }));
+      return;
+    }
+
+    const userId = user.userId;
+
+    // List meetings
+    if (req.method === 'GET' && urlPath === '/api/meetings') {
+      const meetings = await loadMeetings(userId);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(meetings));
+      return;
+    }
+
+    // Save meeting
+    if (req.method === 'POST' && urlPath === '/api/meetings') {
+      try {
+        const body = JSON.parse(await readBody(req));
+        await ensureUserDirs(userId);
+        const meetings = await loadMeetings(userId);
+        meetings.unshift(body);
+        if (meetings.length > 200) meetings.splice(200);
+        await saveMeetings(userId, meetings);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+      return;
+    }
+
+    // Delete meeting
+    const deleteMatch = urlPath.match(/^\/api\/meetings\/([^/]+)$/);
+    if (req.method === 'DELETE' && deleteMatch) {
+      const id = deleteMatch[1];
+      try {
+        const meetings = await loadMeetings(userId);
+        await saveMeetings(userId, meetings.filter((m) => m.id !== id));
+        try { await unlink(audioPath(userId, id)); } catch {}
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+      return;
+    }
+
+    // Upload audio
+    const audioUploadMatch = urlPath.match(/^\/api\/meetings\/([^/]+)\/audio$/);
+    if (req.method === 'POST' && audioUploadMatch) {
+      const id = audioUploadMatch[1];
+      try {
+        const chunks = [];
+        await new Promise((resolve, reject) => {
+          req.on('data', (c) => chunks.push(c));
+          req.on('end', resolve);
+          req.on('error', reject);
         });
-        preq.on('error', reject);
-        preq.on('timeout', () => { preq.destroy(); reject(new Error('diarize timeout')); });
-        preq.write(bodyBuf);
-        preq.end();
-      });
-      res.writeHead(result.status, { 'Content-Type': 'application/json' });
-      res.end(result.body);
-    } catch (err) {
-      console.error('Diarize error:', err.message);
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+        await ensureUserDirs(userId);
+        await writeFile(audioPath(userId, id), Buffer.concat(chunks));
+        const meetings = await loadMeetings(userId);
+        const m = meetings.find((x) => x.id === id);
+        if (m) { m.hasAudio = true; await saveMeetings(userId, meetings); }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+      return;
     }
-    return;
+
+    // Get audio
+    const audioGetMatch = urlPath.match(/^\/api\/meetings\/([^/]+)\/audio$/);
+    if ((req.method === 'GET' || req.method === 'HEAD') && audioGetMatch) {
+      const id = audioGetMatch[1];
+      try {
+        if (req.method === 'HEAD') {
+          await access(audioPath(userId, id));
+          res.writeHead(200, { 'Content-Type': 'audio/webm' });
+          res.end();
+        } else {
+          const data = await readFile(audioPath(userId, id));
+          res.writeHead(200, { 'Content-Type': 'audio/webm' });
+          res.end(data);
+        }
+      } catch {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'not found' }));
+      }
+      return;
+    }
+
+    // Generate title
+    if (req.method === 'POST' && urlPath === '/api/generate-title') {
+      try {
+        const body = JSON.parse(await readBody(req));
+        const content = body.summary || body.transcript || '';
+        if (!content) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'summary or transcript required' }));
+          return;
+        }
+        const result = await proxyToQwen({
+          model: QWEN_MODEL,
+          messages: [
+            { role: 'system', content: TITLE_SYSTEM_PROMPT },
+            { role: 'user', content: `请根据以下会议纪要生成一个简洁的会议标题：\n\n${content.slice(0, 2000)}` },
+          ],
+          temperature: 0.3,
+          max_tokens: 50,
+          chat_template_kwargs: { enable_thinking: false },
+        });
+        const qwen = JSON.parse(result.body);
+        const title = (qwen?.choices?.[0]?.message?.content || '').trim();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ title }));
+      } catch (err) {
+        console.error('Title generation error:', err.message);
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+      return;
+    }
+
+    // Generate summary
+    if (req.method === 'POST' && urlPath === '/api/generate-summary') {
+      try {
+        const body = JSON.parse(await readBody(req));
+        const { transcript } = body;
+        if (!transcript) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'transcript required' }));
+          return;
+        }
+        console.log(`[${new Date().toLocaleTimeString()}] [${user.username}] Generating summary (${transcript.length} chars)...`);
+        const result = await proxyToQwen({
+          model: QWEN_MODEL,
+          messages: [
+            { role: 'system', content: SUMMARY_SYSTEM_PROMPT },
+            { role: 'user', content: `以下是完整的会议录音文本，请生成正式会议纪要：\n\n${transcript}` },
+          ],
+          temperature: 0.3,
+          max_tokens: 4000,
+          chat_template_kwargs: { enable_thinking: false },
+        });
+        const qwen = JSON.parse(result.body);
+        const summaryText = qwen?.choices?.[0]?.message?.content || '';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ summary: summaryText }));
+      } catch (err) {
+        console.error('Summary error:', err.message);
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+      return;
+    }
+
+    // Extract outline
+    if (req.method === 'POST' && urlPath === '/api/extract-outline') {
+      try {
+        const body = JSON.parse(await readBody(req));
+        const { transcript } = body;
+        if (!transcript) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'transcript required' }));
+          return;
+        }
+        const result = await proxyToQwen({
+          model: QWEN_MODEL,
+          messages: [
+            { role: 'system', content: SYSTEM_PROMPT },
+            { role: 'user', content: `以下是会议的实时转录文本，请提取结构化大纲：\n\n${transcript}` },
+          ],
+          temperature: 0.3,
+          max_tokens: 2000,
+          chat_template_kwargs: { enable_thinking: false },
+        });
+        res.writeHead(result.status, { 'Content-Type': 'application/json' });
+        res.end(result.body);
+      } catch (err) {
+        console.error('Outline error:', err.message);
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+      return;
+    }
+
+    // Diarize proxy
+    if (req.method === 'POST' && urlPath === '/api/diarize') {
+      try {
+        const chunks = [];
+        await new Promise((resolve, reject) => {
+          req.on('data', (c) => chunks.push(c));
+          req.on('end', resolve);
+          req.on('error', reject);
+        });
+        const bodyBuf = Buffer.concat(chunks);
+        const url = new URL(DIARIZE_API + '/diarize');
+        const opts = {
+          hostname: url.hostname,
+          port: url.port || 80,
+          path: url.pathname,
+          method: 'POST',
+          headers: {
+            'Content-Type': req.headers['content-type'] || 'application/octet-stream',
+            'Content-Length': bodyBuf.length,
+          },
+          timeout: 300000,
+        };
+        const result = await new Promise((resolve, reject) => {
+          const preq = httpRequest(opts, (pres) => {
+            const pc = [];
+            pres.on('data', (c) => pc.push(c));
+            pres.on('end', () => resolve({ status: pres.statusCode, body: Buffer.concat(pc).toString() }));
+          });
+          preq.on('error', reject);
+          preq.on('timeout', () => { preq.destroy(); reject(new Error('diarize timeout')); });
+          preq.write(bodyBuf);
+          preq.end();
+        });
+        res.writeHead(result.status, { 'Content-Type': 'application/json' });
+        res.end(result.body);
+      } catch (err) {
+        console.error('Diarize error:', err.message);
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+      return;
+    }
+
   }
 
-  // API: health check
+  // Health check (public - no auth required)
   if (urlPath === '/api/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ status: 'ok', qwen_api: QWEN_API, model: QWEN_MODEL }));
@@ -419,7 +527,7 @@ const server = tlsOptions
   ? createHttpsServer(tlsOptions, handler)
   : createHttpServer(handler);
 
-// WebSocket proxy: /ws/asr (browser wss) → FunASR ws://localhost:10095
+// WebSocket proxy: /ws/asr → FunASR
 const FUNASR_PORT = 10095;
 server.on('upgrade', (req, socket, head) => {
   if (req.url !== '/ws/asr') {

@@ -11,17 +11,25 @@ import { SummaryPanel } from './components/SummaryPanel';
 import { MeetingDetailModal } from './components/MeetingDetailModal';
 import { RecordingControls } from './components/RecordingControls';
 import { OperationToast } from './components/OperationToast';
+import { AuthView } from './components/AuthView';
 
-// App views: 'home' | 'recording' | 'summary'
+function getStoredUser() {
+  try { return JSON.parse(localStorage.getItem('auth_user')); } catch { return null; }
+}
+function getAuthHeaders() {
+  const token = localStorage.getItem('auth_token');
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
 
 function App() {
+  const [user, setUser] = useState(getStoredUser);
   const [view, setView] = useState('home');
   const [summary, setSummary] = useState('');
   const [isGeneratingSummary, setIsGeneratingSummary] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
-  const [history, setHistory] = useState(null); // loaded lazily
+  const [history, setHistory] = useState(null);
   const [selectedMeeting, setSelectedMeeting] = useState(null);
-  const [toast, setToast] = useState(null); // { status: 'loading'|'success', message: string }
+  const [toast, setToast] = useState(null);
   const toastTimerRef = useRef(null);
   const meetingStartTimeRef = useRef(null);
 
@@ -31,6 +39,15 @@ function App() {
     if (status === 'success') {
       toastTimerRef.current = setTimeout(() => setToast(null), 1500);
     }
+  }, []);
+
+  const handleLogin = useCallback((u) => setUser(u), []);
+
+  const handleLogout = useCallback(() => {
+    localStorage.removeItem('auth_token');
+    localStorage.removeItem('auth_user');
+    setUser(null);
+    setHistory(null);
   }, []);
 
   const {
@@ -65,12 +82,10 @@ function App() {
     setHistory(data);
   }, [loadHistory]);
 
-  // Load history on mount
   useEffect(() => {
-    refreshHistory();
-  }, [refreshHistory]);
+    if (user) refreshHistory();
+  }, [user, refreshHistory]);
 
-  // Trigger outline extraction while recording
   useEffect(() => {
     if (segments.length > 0 && view === 'recording') {
       const transcript = getFullTranscript();
@@ -88,9 +103,13 @@ function App() {
     try {
       const res = await fetch('/api/generate-summary', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
         body: JSON.stringify({ transcript }),
       });
+      if (res.status === 401) {
+        setSummary('登录状态已过期，请重新登录后再生成纪要。');
+        return;
+      }
       const data = await res.json();
       setSummary(data.summary || '');
     } catch (err) {
@@ -108,9 +127,8 @@ function App() {
     setSummary('');
     meetingStartTimeRef.current = new Date().toISOString();
     setView('recording');
-    // Delay start so view has transitioned
     setTimeout(() => startRecording(), 100);
-  }, [resetRecording, resetOutline, startRecording]);
+  }, [resetRecording, resetOutline, resetDiarization, startRecording]);
 
   const handleStop = useCallback(() => {
     const transcript = getFullTranscript();
@@ -118,7 +136,6 @@ function App() {
     stopRecording();
     setView('summary');
     generateSummary(transcript);
-    // Diarization: get audio blob and run in background
     getAudioBlob().then((blob) => {
       if (blob) runDiarization(blob, frozenSegments);
     });
@@ -129,22 +146,21 @@ function App() {
     setIsSaving(true);
     showToast('loading', '保存中...');
     try {
-      // 优先用 pyannote 分离后的结果，否则用 FunASR 原始段落
       const finalSegments = diarizedSegments ?? segments;
       const transcript = finalSegments.map((s) => `${s.speaker}: ${s.text}`).join('\n');
 
-      // Auto-generate title from summary via AI
       let title = `会议 ${new Date().toLocaleDateString()}`;
       try {
         const titleRes = await fetch('/api/generate-title', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
           body: JSON.stringify({ summary }),
         });
-        const titleData = await titleRes.json();
-        if (titleData.title) title = titleData.title;
+        if (titleRes.status !== 401) {
+          const titleData = await titleRes.json();
+          if (titleData.title) title = titleData.title;
+        }
       } catch {
-        // fallback: extract from summary markdown or outline
         const firstSection = outline?.sections?.[0];
         title =
           firstSection?.title ||
@@ -153,8 +169,6 @@ function App() {
       }
 
       const meetingId = Date.now().toString();
-
-      // Save meeting metadata first
       await saveMeeting({
         id: meetingId,
         createdAt: meetingStartTimeRef.current || new Date().toISOString(),
@@ -173,7 +187,6 @@ function App() {
       await refreshHistory();
       setView('home');
 
-      // Upload audio in background after navigation (non-blocking)
       getAudioBlob().then((audioBlob) => {
         if (audioBlob) saveAudioBlob(meetingId, audioBlob);
       });
@@ -181,18 +194,8 @@ function App() {
       setIsSaving(false);
     }
   }, [
-    diarizedSegments,
-    segments,
-    getAudioBlob,
-    outline,
-    summary,
-    elapsedTime,
-    saveMeeting,
-    resetRecording,
-    resetOutline,
-    resetDiarization,
-    refreshHistory,
-    showToast,
+    diarizedSegments, segments, getAudioBlob, outline, summary, elapsedTime,
+    saveMeeting, resetRecording, resetOutline, resetDiarization, refreshHistory, showToast,
   ]);
 
   const handleDiscardSummary = useCallback(async () => {
@@ -214,6 +217,11 @@ function App() {
     [deleteMeeting, refreshHistory, showToast]
   );
 
+  // Not logged in → show auth view
+  if (!user) {
+    return <AuthView onLogin={handleLogin} />;
+  }
+
   // HOME VIEW
   if (view === 'home') {
     return (
@@ -223,6 +231,8 @@ function App() {
           onNewMeeting={handleNewMeeting}
           onOpenMeeting={setSelectedMeeting}
           onDeleteMeeting={handleDeleteMeeting}
+          user={user}
+          onLogout={handleLogout}
         />
         {selectedMeeting && (
           <MeetingDetailModal
@@ -253,9 +263,7 @@ function App() {
           )}
 
           {connectionError && (
-            <div className="browser-notice">
-              {connectionError}
-            </div>
+            <div className="browser-notice">{connectionError}</div>
           )}
 
           <TranscriptPanel

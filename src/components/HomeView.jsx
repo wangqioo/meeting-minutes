@@ -9,7 +9,7 @@ function formatDuration(seconds) {
   return m > 0 ? `${m}分${s}秒` : `${s}秒`;
 }
 
-export function HomeView({ history, onNewMeeting, onOpenMeeting, onDeleteMeeting }) {
+export function HomeView({ history, onNewMeeting, onOpenMeeting, onDeleteMeeting, user, onLogout }) {
   return (
     <div className="home-view">
       <div className="home-header">
@@ -22,9 +22,17 @@ export function HomeView({ history, onNewMeeting, onOpenMeeting, onDeleteMeeting
           </svg>
           <span>会议纪要</span>
         </div>
-        <button className="btn-new-meeting" onClick={onNewMeeting}>
-          + 开始新会议
-        </button>
+        <div className="home-header-right">
+          {user && (
+            <div className="home-user-info">
+              <span className="home-username">{user.username}</span>
+              <button className="btn-logout" onClick={onLogout} title="退出登录">退出</button>
+            </div>
+          )}
+          <button className="btn-new-meeting" onClick={onNewMeeting}>
+            + 开始新会议
+          </button>
+        </div>
       </div>
 
       {history.length === 0 ? (

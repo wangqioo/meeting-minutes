@@ -26,3 +26,11 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# User data and TLS certificates (server-specific, do not commit)
+data/
+cert/
+wheels/
+
+# PM2
+ecosystem.config.cjs

@@ -1,4 +1,9 @@
 import { useState, useEffect } from 'react';
+
+function getAuthHeaders() {
+  const token = localStorage.getItem('auth_token');
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
 import { getAudioUrl } from '../hooks/useMeetingStorage';
 
 function formatDate(isoStr) {
@@ -57,7 +62,7 @@ export function MeetingDetailModal({ meeting, onClose }) {
 
   useEffect(() => {
     if (meeting.hasAudio) {
-      fetch(getAudioUrl(meeting.id), { method: 'HEAD' })
+      fetch(getAudioUrl(meeting.id), { method: 'HEAD', headers: getAuthHeaders() })
         .then((r) => setAudioExists(r.ok))
         .catch(() => setAudioExists(false));
     }
