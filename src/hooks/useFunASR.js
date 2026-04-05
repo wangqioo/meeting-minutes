@@ -39,6 +39,7 @@ export function useFunASR() {
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
   const audioBlobRef = useRef(null);
+  const pcmChunksRef = useRef([]);
   const reconnectTimerRef = useRef(null);
 
   const formatTime = useCallback((seconds) => {
@@ -46,6 +47,36 @@ export function useFunASR() {
     const s = seconds % 60;
     return `${m}:${s.toString().padStart(2, '0')}`;
   }, []);
+
+
+  // Build a valid WAV blob from an array of Int16 PCM ArrayBuffers (16kHz mono)
+  function buildWAV(chunks) {
+    if (!chunks || chunks.length === 0) return null;
+    let totalBytes = 0;
+    for (const c of chunks) totalBytes += c.byteLength;
+    const wav = new ArrayBuffer(44 + totalBytes);
+    const view = new DataView(wav);
+    const setStr = (off, str) => { for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i)); };
+    setStr(0, 'RIFF');
+    view.setUint32(4, 36 + totalBytes, true);
+    setStr(8, 'WAVE');
+    setStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, 16000, true);
+    view.setUint32(28, 32000, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    setStr(36, 'data');
+    view.setUint32(40, totalBytes, true);
+    let offset = 44;
+    for (const c of chunks) {
+      new Uint8Array(wav).set(new Uint8Array(c), offset);
+      offset += c.byteLength;
+    }
+    return new Blob([wav], { type: 'audio/wav' });
+  }
 
   const cleanup = useCallback(() => {
     if (reconnectTimerRef.current) {
@@ -204,7 +235,10 @@ export function useFunASR() {
         if (e.data && e.data.size > 0) audioChunksRef.current.push(e.data);
       };
       mr.onstop = () => {
-        audioBlobRef.current = new Blob(audioChunksRef.current, { type: mimeType || 'audio/webm' });
+        // Prefer PCM-based WAV (built in stopRecording); fall back to MediaRecorder blob
+        if (!audioBlobRef.current) {
+          audioBlobRef.current = new Blob(audioChunksRef.current, { type: mimeType || 'audio/webm' });
+        }
       };
       mr.start(1000);
     } catch (e) {
@@ -235,6 +269,10 @@ export function useFunASR() {
     workletRef.current = worklet;
 
     worklet.port.onmessage = (e) => {
+      // Collect PCM for WAV-based diarization
+      if (isRecordingRef.current && e.data && e.data.byteLength > 0) {
+        pcmChunksRef.current.push(e.data.slice(0));
+      }
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         wsRef.current.send(e.data);
       }
@@ -256,6 +294,10 @@ export function useFunASR() {
 
   const stopRecording = useCallback(() => {
     isRecordingRef.current = false;
+    // Build WAV from PCM chunks before anything is cleaned up
+    if (pcmChunksRef.current.length > 0) {
+      audioBlobRef.current = buildWAV(pcmChunksRef.current);
+    }
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       mediaRecorderRef.current.stop();
       mediaRecorderRef.current = null;
@@ -305,6 +347,7 @@ export function useFunASR() {
     segCountRef.current = 0;
     audioChunksRef.current = [];
     audioBlobRef.current = null;
+    pcmChunksRef.current = [];
   }, [stopRecording]);
 
   const getFullTranscript = useCallback(() => {

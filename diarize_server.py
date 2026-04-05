@@ -9,7 +9,9 @@ import tempfile
 import subprocess
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
-import cgi
+import re
+import email.parser
+import email.policy
 
 HF_TOKEN = os.environ.get("HF_TOKEN", "")
 PORT = int(os.environ.get("DIARIZE_PORT", "9876"))
@@ -45,18 +47,85 @@ def get_pipeline():
     return _pipeline
 
 
+def parse_multipart_audio(body, content_type):
+    """Extract the first file field from a multipart/form-data body."""
+    m = re.search(r"boundary=([^\s;]+)", content_type)
+    if not m:
+        return body, "audio.webm"
+    boundary = m.group(1).encode()
+    delimiter = b"--" + boundary
+    parts = body.split(delimiter)
+    for part in parts[1:]:
+        if part in (b"--", b"--\r\n", b""):
+            continue
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+        sep = part.find(b"\r\n\r\n")
+        if sep == -1:
+            continue
+        headers_raw = part[:sep].decode("utf-8", errors="replace")
+        data = part[sep+4:]
+        if data.endswith(b"\r\n"):
+            data = data[:-2]
+        fn_m = re.search(r'filename="([^"]+)"', headers_raw)
+        filename = fn_m.group(1) if fn_m else "audio.webm"
+        return data, filename
+    return body, "audio.webm"
+
+
 def convert_to_wav(src_path, dst_path):
-    cmd = ["ffmpeg", "-y", "-i", src_path, "-ar", "16000", "-ac", "1", "-f", "wav", dst_path]
-    result = subprocess.run(cmd, capture_output=True, timeout=120)
-    if result.returncode != 0:
-        raise RuntimeError(f"ffmpeg failed: {result.stderr.decode()}")
+    """Convert any audio format to 16kHz mono WAV.
+    Tries multiple strategies to handle Chrome/Safari MediaRecorder quirks."""
+
+    strategies = [
+        # 1. Auto-detect + discard corrupt frames (handles most Chrome webm)
+        ["ffmpeg", "-y",
+         "-fflags", "+discardcorrupt+genpts",
+         "-analyzeduration", "100M", "-probesize", "100M",
+         "-i", src_path,
+         "-ar", "16000", "-ac", "1", "-f", "wav", dst_path],
+
+        # 2. Force webm with error tolerance (Chrome MediaRecorder incomplete EBML)
+        ["ffmpeg", "-y",
+         "-f", "webm",
+         "-fflags", "+discardcorrupt+genpts",
+         "-i", src_path,
+         "-ar", "16000", "-ac", "1", "-f", "wav", dst_path],
+
+        # 3. Force mp4 (Safari/iOS)
+        ["ffmpeg", "-y", "-f", "mp4",
+         "-i", src_path,
+         "-ar", "16000", "-ac", "1", "-f", "wav", dst_path],
+
+        # 4. Force ogg (some Android browsers)
+        ["ffmpeg", "-y", "-f", "ogg",
+         "-i", src_path,
+         "-ar", "16000", "-ac", "1", "-f", "wav", dst_path],
+
+        # 5. Raw PCM s16le 16kHz mono (AudioWorklet WAV fallback)
+        ["ffmpeg", "-y", "-f", "s16le", "-ar", "16000", "-ac", "1",
+         "-i", src_path,
+         "-ar", "16000", "-ac", "1", "-f", "wav", dst_path],
+    ]
+
+    first_error = None
+    for cmd in strategies:
+        result = subprocess.run(cmd, capture_output=True, timeout=120)
+        if result.returncode == 0:
+            return
+        if first_error is None:
+            first_error = result.stderr.decode()
+
+    raise RuntimeError(f"ffmpeg failed: {first_error}")
 
 
 def diarize(audio_path):
     pipeline = get_pipeline()
-    diarization = pipeline(audio_path)
+    result = pipeline(audio_path)
+    # pyannote.audio 4.x returns DiarizeOutput; .speaker_diarization is the Annotation
+    annotation = getattr(result, "speaker_diarization", result)
     segments = []
-    for turn, _, speaker in diarization.itertracks(yield_label=True):
+    for turn, _, speaker in annotation.itertracks(yield_label=True):
         segments.append({
             "start": round(turn.start, 3),
             "end": round(turn.end, 3),
@@ -85,17 +154,11 @@ class Handler(BaseHTTPRequestHandler):
         content_type = self.headers.get("Content-Type", "")
         length = int(self.headers.get("Content-Length", 0))
 
+        raw_body = self.rfile.read(length)
         if "multipart" in content_type:
-            form = cgi.FieldStorage(
-                fp=self.rfile,
-                headers=self.headers,
-                environ={"REQUEST_METHOD": "POST", "CONTENT_TYPE": content_type},
-            )
-            field = form["audio"] if "audio" in form else list(form.values())[0]
-            audio_bytes = field.file.read()
-            filename = field.filename or "audio.webm"
+            audio_bytes, filename = parse_multipart_audio(raw_body, content_type)
         else:
-            audio_bytes = self.rfile.read(length)
+            audio_bytes = raw_body
             filename = "audio.webm"
 
         if not audio_bytes:

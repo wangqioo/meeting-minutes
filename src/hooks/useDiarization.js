@@ -73,7 +73,11 @@ export function useDiarization() {
 
     try {
       const form = new FormData();
-      form.append('audio', audioBlob, 'audio.webm');
+      // Use correct extension based on actual MIME type
+      const ext = audioBlob.type.includes('mp4') ? '.mp4'
+        : audioBlob.type.includes('ogg') ? '.ogg'
+        : '.webm';
+      form.append('audio', audioBlob, `audio${ext}`);
 
       const res = await fetch('/api/diarize', { method: 'POST', headers: { ...getAuthHeaders() }, body: form });
       const data = await res.json();

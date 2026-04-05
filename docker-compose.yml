@@ -8,7 +8,7 @@ services:
     environment:
       - PORT=5174
       - HF_TOKEN=${HF_TOKEN:-}
-      - QWEN_API=${QWEN_API:-http://192.168.1.23:30082}
+      - QWEN_API=${QWEN_API:-http://150.158.146.192:6135}
       - QWEN_MODEL=${QWEN_MODEL:-qwen3.5-35b-a3b}
       - DIARIZE_API=http://127.0.0.1:9876
       - JWT_SECRET=${JWT_SECRET:-meeting-minutes-secret-change-in-prod}
